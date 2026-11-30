@@ -230,7 +230,7 @@ const parseDiffHunks = (patch: string): DiffHunk[] => {
     if (hunkHeader) {
       const startLine = Number.parseInt(hunkHeader[1], 10)
       const lineCount = hunkHeader[2] ? Number.parseInt(hunkHeader[2], 10) : 1
-      hunks.push({ startLine, lineCount })
+      if (lineCount > 0) hunks.push({ startLine, lineCount })
     }
   }
 
@@ -254,21 +254,12 @@ const findBestHunkForReview = (
   for (const hunk of fileInfo.hunks) {
     const hunkEndLine = hunk.startLine + hunk.lineCount - 1
 
-    // Check for direct containment or overlap
-    const isContained = reviewStartLine >= hunk.startLine && reviewEndLine <= hunkEndLine
-    const isOverlapping =
-      (reviewStartLine >= hunk.startLine && reviewStartLine <= hunkEndLine) ||
-      (reviewEndLine >= hunk.startLine && reviewEndLine <= hunkEndLine) ||
-      (hunk.startLine >= reviewStartLine && hunkEndLine <= reviewEndLine)
-
-    if (isContained || isOverlapping) {
+    if (reviewStartLine >= hunk.startLine && reviewEndLine <= hunkEndLine) {
       return { hunk, isFuzzy: false }
     }
 
-    // Calculate distance for fuzzy matching
-    const distanceToStart = Math.abs(hunk.startLine - reviewEndLine)
-    const distanceToEnd = Math.abs(hunkEndLine - reviewStartLine)
-    const distance = Math.min(distanceToStart, distanceToEnd)
+    // Overlapping ranges have zero distance, but still need to be moved into the hunk.
+    const distance = Math.max(hunk.startLine - reviewEndLine, reviewStartLine - hunkEndLine, 0)
 
     if (distance < minDistance) {
       minDistance = distance
@@ -575,30 +566,15 @@ async function handleReview(inputs: ActionInputs): Promise<void> {
         const match = findBestHunkForReview(fileInfo, reviewStartLine, reviewEndLine)
 
         if (match) {
-          let comment: ReviewComments[0]
-          if (match.isFuzzy) {
-            const hunkEndLine = match.hunk.startLine + match.hunk.lineCount - 1
-            const originalLines = lineInfo.start_line ? `${lineInfo.start_line}-${lineInfo.line}` : `${lineInfo.line}`
-            const commentBody = `> [!NOTE]\n> This comment was intended for line(s) ${originalLines} but was moved to the closest relevant code block.\n\n${review.review}`
-            comment = {
-              path: review.file,
-              body: commentBody,
-              start_line: match.hunk.startLine,
-              start_side: 'RIGHT',
-              line: hunkEndLine,
-              side: 'RIGHT',
-            }
-          } else {
-            comment = {
-              path: review.file,
-              body: review.review,
-              line: lineInfo.line,
-              side: 'RIGHT',
-            }
-            if (lineInfo.start_line) {
-              comment.start_line = lineInfo.start_line
-              comment.start_side = 'RIGHT'
-            }
+          const startLine = match.isFuzzy ? match.hunk.startLine : reviewStartLine
+          const endLine = match.isFuzzy ? match.hunk.startLine + match.hunk.lineCount - 1 : reviewEndLine
+          const body = match.isFuzzy
+            ? `> [!NOTE]\n> This comment was intended for line(s) ${review.lines.trim()} but was moved to the closest relevant code block.\n\n${review.review}`
+            : review.review
+          const comment: ReviewComments[0] = { path: review.file, body, line: endLine, side: 'RIGHT' }
+          if (startLine < endLine) {
+            comment.start_line = startLine
+            comment.start_side = 'RIGHT'
           }
           postableComments.push(comment)
         } else {
