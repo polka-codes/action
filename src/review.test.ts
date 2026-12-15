@@ -9,7 +9,7 @@ if (!node) throw new Error('Node.js is required to test the shipped Action.')
 const undiciPath = createRequire(import.meta.url).resolve('undici/index.js')
 
 describe('Action review bundle', () => {
-  it('submits valid inline ranges and puts deletion-only suggestions in the review body', async () => {
+  it('posts numeric and L-prefixed locations inline and puts deletion-only suggestions in the review body', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'polka-review-'))
     const apiFixture = join(directory, 'github.cjs')
     try {
@@ -32,6 +32,7 @@ api.intercept({ path: pull + '/files?page=2' }).reply(200, [
   { filename: 'deletion.ts', status: 'modified', patch: '@@ -10,3 +9,0 @@\\n-a\\n-b\\n-c' },
   { filename: 'partial.ts', status: 'modified', patch: '@@ -20,2 +20,3 @@\\n a\\n+b\\n c' },
   { filename: 'single.ts', status: 'modified', patch: '@@ -40,0 +41 @@\\n+a' },
+  { filename: 'prefixed.ts', status: 'modified', patch: '@@ -878,0 +879,4 @@\\n+a\\n+b\\n+c\\n+d' },
 ], json)
 api.intercept({ method: 'POST', path: '/graphql' }).reply(200, { data: { viewer: { login: 'bot' } } }, json)
 api.intercept({ method: 'POST', path: '/graphql' }).reply(200, {
@@ -49,6 +50,8 @@ api.intercept({ method: 'POST', path: pull + '/reviews' }).reply(({ body }) => {
           { file: 'deletion.ts', lines: '10', review: 'Deletion suggestion' },
           { file: 'partial.ts', lines: '18-21', review: 'Partial suggestion' },
           { file: 'single.ts', lines: '40', review: 'Single-line suggestion' },
+          { file: 'prefixed.ts', lines: 'L879-L882', review: 'Prefixed range suggestion' },
+          { file: 'prefixed.ts', lines: 'L879', review: 'Prefixed single-line suggestion' },
         ],
       }
       for (const command of ['rg', 'git', 'npm', 'polka']) {
@@ -82,6 +85,8 @@ api.intercept({ method: 'POST', path: pull + '/reviews' }).reply(({ body }) => {
           side: 'RIGHT',
         },
         { path: 'single.ts', body: expect.stringContaining('Single-line suggestion'), line: 41, side: 'RIGHT' },
+        { path: 'prefixed.ts', body: 'Prefixed range suggestion', start_line: 879, start_side: 'RIGHT', line: 882, side: 'RIGHT' },
+        { path: 'prefixed.ts', body: 'Prefixed single-line suggestion', line: 879, side: 'RIGHT' },
       ])
     } finally {
       await rm(directory, { recursive: true, force: true })

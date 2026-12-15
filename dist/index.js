@@ -35419,15 +35419,14 @@ ${combinedBody}`);
       throw new Error("PR data not available for review.");
     }
     const parseLines = (lines) => {
-      const trimmedLines = lines.trim();
-      if (/^\d+$/.test(trimmedLines)) {
-        const line = Number(trimmedLines);
-        return line > 0 ? { line } : null;
-      }
-      if (/^\d+-\d+$/.test(trimmedLines)) {
-        const [start, end] = trimmedLines.split("-").map((n) => Number(n));
-        if (start >= 1 && end >= start)
-          return { start_line: start, line: end };
+      const match = /^L?(\d+)(?:-L?(\d+))?$/.exec(lines.trim());
+      if (match) {
+        const [, start, end] = match;
+        const startLine = Number(start);
+        const line = Number(end ?? start);
+        if (startLine >= 1 && line >= startLine) {
+          return end === undefined ? { line } : { start_line: startLine, line };
+        }
       }
       core.warning(`Invalid lines format: "${lines}". It will be included in the main comment.`);
       return null;
