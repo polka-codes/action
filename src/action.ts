@@ -216,25 +216,79 @@ interface DiffHunk {
   lineCount: number
 }
 
-interface FileChangeInfo {
-  filename: string
+interface ParsedPatch {
   hunks: DiffHunk[]
+  complete: boolean
 }
 
-const parseDiffHunks = (patch: string): DiffHunk[] => {
+const parsePatch = (patch: string): ParsedPatch => {
   const hunks: DiffHunk[] = []
-  const lines = patch.split('\n')
+  let complete = true
+  let hunk: DiffHunk | undefined
+  let oldRemaining = 0
+  let newRemaining = 0
 
-  for (const line of lines) {
-    const hunkHeader = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/)
-    if (hunkHeader) {
-      const startLine = Number.parseInt(hunkHeader[1], 10)
-      const lineCount = hunkHeader[2] ? Number.parseInt(hunkHeader[2], 10) : 1
-      if (lineCount > 0) hunks.push({ startLine, lineCount })
+  for (const line of patch.split('\n')) {
+    const header = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line)
+    if (header) {
+      if (hunk) complete = false
+      const [, oldCount, startLine, newCount] = header
+      oldRemaining = Number(oldCount ?? 1)
+      newRemaining = Number(newCount ?? 1)
+      hunk = { startLine: Number(startLine), lineCount: newRemaining }
+      continue
+    }
+    if (!hunk || line.startsWith('\\ ')) continue
+
+    const prefix = line[0]
+    if (prefix !== ' ' && prefix !== '-' && prefix !== '+') {
+      complete = false
+      hunk = undefined
+      continue
+    }
+    if (prefix !== '+') oldRemaining--
+    if (prefix !== '-') newRemaining--
+
+    if (oldRemaining < 0 || newRemaining < 0) {
+      complete = false
+      hunk = undefined
+    } else if (oldRemaining === 0 && newRemaining === 0) {
+      if (hunk.lineCount > 0) hunks.push(hunk)
+      hunk = undefined
     }
   }
 
-  return hunks
+  return { hunks, complete: complete && hunk === undefined }
+}
+
+const unquoteDiffPath = (path: string): string => {
+  if (!path.startsWith('"') || !path.endsWith('"')) return path
+
+  const escapes: Record<string, number | undefined> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 }
+  const quoted = path.slice(1, -1)
+  const parts: Buffer[] = []
+  let start = 0
+  for (const match of quoted.matchAll(/\\([0-7]{3}|[abtnvfr"\\])/g)) {
+    parts.push(Buffer.from(quoted.slice(start, match.index)))
+    parts.push(Buffer.from([escapes[match[1]] ?? Number.parseInt(match[1], 8)]))
+    start = match.index + match[0].length
+  }
+  parts.push(Buffer.from(quoted.slice(start)))
+  return Buffer.concat(parts).toString('utf8')
+}
+
+const fillMissingPatches = (diff: string, fileChanges: Map<string, ParsedPatch | null>) => {
+  for (const section of diff.split(/(?:^|\n)diff --git /).slice(1)) {
+    // The destination marker contains the new path, including for renames.
+    const destination = /(?:^|\n)\+\+\+ ([^\t\r\n]+)/.exec(section)?.[1]
+    if (!destination) continue
+
+    const path = unquoteDiffPath(destination)
+    if (!path.startsWith('b/')) continue
+
+    const filename = path.slice(2)
+    if (fileChanges.get(filename) === null) fileChanges.set(filename, parsePatch(section))
+  }
 }
 
 interface HunkMatch {
@@ -242,16 +296,11 @@ interface HunkMatch {
   isFuzzy: boolean
 }
 
-const findBestHunkForReview = (
-  fileInfo: FileChangeInfo,
-  reviewStartLine: number,
-  reviewEndLine: number,
-  maxDistance = 10,
-): HunkMatch | null => {
+const findBestHunkForReview = (patch: ParsedPatch, reviewStartLine: number, reviewEndLine: number): HunkMatch | null => {
   let bestMatch: HunkMatch | null = null
   let minDistance = Number.POSITIVE_INFINITY
 
-  for (const hunk of fileInfo.hunks) {
+  for (const hunk of patch.hunks) {
     const hunkEndLine = hunk.startLine + hunk.lineCount - 1
 
     if (reviewStartLine >= hunk.startLine && reviewEndLine <= hunkEndLine) {
@@ -267,7 +316,8 @@ const findBestHunkForReview = (
     }
   }
 
-  if (bestMatch && minDistance <= maxDistance) {
+  // An incomplete patch may be missing a closer hunk.
+  if (patch.complete && minDistance <= 10) {
     return bestMatch
   }
 
@@ -433,40 +483,33 @@ async function handleReview(inputs: ActionInputs): Promise<void> {
   const octokit = github.getOctokit(process.env.GITHUB_TOKEN ?? '')
   const { owner, repo } = github.context.repo
 
-  const getPrData = async (prNumber: number) => {
+  const getPrReviewContext = async (prNumber: number) => {
+    const params = { owner, repo, pull_number: prNumber }
     core.info(`Fetching PR #${prNumber} for base branch information.`)
-    const { data: prData } = await octokit.rest.pulls.get({ owner, repo, pull_number: prNumber })
-    const baseBranchRef = prData.base.ref
+    const { data: pr } = await octokit.rest.pulls.get(params)
+    const baseBranchRef = pr.base.ref
     core.info(`Base branch is '${baseBranchRef}'. Fetching...`)
     const fetchResult = await safeExec('git', ['fetch', 'origin', baseBranchRef])
     if (fetchResult.exitCode !== 0) {
       core.warning(`git fetch origin ${baseBranchRef} failed. This may cause issues with the review.`)
     }
-    return prData
-  }
 
-  const getPrFiles = async (prNumber: number): Promise<Map<string, FileChangeInfo>> => {
     core.info(`Fetching PR #${prNumber} files for diff validation.`)
-    const files = await octokit.paginate(octokit.rest.pulls.listFiles, { owner, repo, pull_number: prNumber })
+    const files = await octokit.paginate(octokit.rest.pulls.listFiles, params)
 
-    const fileChanges = new Map<string, FileChangeInfo>()
+    // A null value marks a changed file whose patch was omitted.
+    const fileChanges = new Map<string, ParsedPatch | null>()
 
     for (const file of files) {
-      if (file.patch && (file.status === 'modified' || file.status === 'added' || file.status === 'renamed')) {
-        const hunks = parseDiffHunks(file.patch)
-        fileChanges.set(file.filename, {
-          filename: file.filename,
-          hunks,
-        })
-        core.debug(`Parsed ${hunks.length} diff hunks for file: ${file.filename}`)
-      }
+      if (file.status !== 'modified' && file.status !== 'added' && file.status !== 'renamed') continue
+
+      fileChanges.set(file.filename, file.patch ? parsePatch(file.patch) : null)
     }
 
-    return fileChanges
+    return { pr, fileChanges }
   }
 
-  const pr = inputs.prNumber ? await getPrData(inputs.prNumber) : undefined
-  const fileChanges = inputs.prNumber ? await getPrFiles(inputs.prNumber) : new Map<string, FileChangeInfo>()
+  const reviewContext = inputs.prNumber ? await getPrReviewContext(inputs.prNumber) : undefined
 
   let configArgs: string[] = []
   if (inputs.config) {
@@ -533,8 +576,31 @@ async function handleReview(inputs: ActionInputs): Promise<void> {
   if (specificReviews.length > 0 && inputs.prNumber) {
     core.info(`Posting a PR review with up to ${specificReviews.length} specific comments.`)
 
-    if (!pr) {
+    if (!reviewContext) {
       throw new Error('PR data not available for review.')
+    }
+    const { pr, fileChanges } = reviewContext
+
+    const loadMissingPatches = async (prNumber: number) => {
+      core.info(`Fetching the full diff for PR #${prNumber} because a reviewed file has no patch.`)
+      try {
+        const params = { owner, repo, pull_number: prNumber }
+        const response = await octokit.rest.pulls.get({ ...params, headers: { accept: 'application/vnd.github.diff' } })
+        const data: unknown = response.data
+        const diff = data instanceof ArrayBuffer ? new TextDecoder().decode(data) : data
+        if (typeof diff !== 'string') throw new Error('GitHub did not return a text diff.')
+
+        const { data: currentPr } = await octokit.rest.pulls.get(params)
+        if (currentPr.head.sha !== pr.head.sha || currentPr.base.sha !== pr.base.sha) {
+          core.warning(`PR #${prNumber} changed during the review. Skipping inline locations from the full diff.`)
+          return
+        }
+
+        fillMissingPatches(diff, fileChanges)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Unknown error'
+        core.warning(`Could not load the full diff for PR #${prNumber}: ${message}`)
+      }
     }
 
     const parseLines = (lines: string): { line: number; start_line?: number } | null => {
@@ -555,36 +621,49 @@ async function handleReview(inputs: ActionInputs): Promise<void> {
     type ReviewComments = NonNullable<CreateReviewParameters['comments']>
     const postableComments: ReviewComments = []
     const unpostableReviews: SpecificReview[] = []
+    let fullDiffRequested = false
 
     for (const review of specificReviews) {
       const lineInfo = parseLines(review.lines)
-      const fileInfo = fileChanges.get(review.file)
-
-      if (lineInfo && fileInfo) {
-        const reviewStartLine = lineInfo.start_line ?? lineInfo.line
-        const reviewEndLine = lineInfo.line
-        const match = findBestHunkForReview(fileInfo, reviewStartLine, reviewEndLine)
-
-        if (match) {
-          const startLine = match.isFuzzy ? match.hunk.startLine : reviewStartLine
-          const endLine = match.isFuzzy ? match.hunk.startLine + match.hunk.lineCount - 1 : reviewEndLine
-          const body = match.isFuzzy
-            ? `> [!NOTE]\n> This comment was intended for line(s) ${review.lines.trim()} but was moved to the closest relevant code block.\n\n${review.review}`
-            : review.review
-          const comment: ReviewComments[0] = { path: review.file, body, line: endLine, side: 'RIGHT' }
-          if (startLine < endLine) {
-            comment.start_line = startLine
-            comment.start_side = 'RIGHT'
-          }
-          postableComments.push(comment)
-        } else {
-          core.debug(`No suitable hunk found for comment on ${review.file}:${review.lines}, moving to unpostable reviews`)
-          unpostableReviews.push(review)
-        }
-      } else {
-        if (!fileInfo) core.debug(`File ${review.file} not in PR changes.`)
+      if (!lineInfo) {
         unpostableReviews.push(review)
+        continue
       }
+
+      let patch = fileChanges.get(review.file)
+      if (patch === null && !fullDiffRequested) {
+        fullDiffRequested = true
+        await loadMissingPatches(inputs.prNumber)
+        patch = fileChanges.get(review.file)
+      }
+      const location = JSON.stringify(`${review.file}:${review.lines}`)
+      if (!patch) {
+        if (patch === null) core.info(`No patch available to attach a comment to ${location}.`)
+        else core.debug(`File for ${location} is outside the reviewable PR changes.`)
+        unpostableReviews.push(review)
+        continue
+      }
+
+      const reviewStartLine = lineInfo.start_line ?? lineInfo.line
+      const reviewEndLine = lineInfo.line
+      const match = findBestHunkForReview(patch, reviewStartLine, reviewEndLine)
+      if (!match) {
+        core.info(`No complete diff hunk matched ${location}.`)
+        unpostableReviews.push(review)
+        continue
+      }
+
+      const startLine = match.isFuzzy ? match.hunk.startLine : reviewStartLine
+      const endLine = match.isFuzzy ? match.hunk.startLine + match.hunk.lineCount - 1 : reviewEndLine
+      const body = match.isFuzzy
+        ? `> [!NOTE]\n> This comment was intended for line(s) ${review.lines.trim()} but was moved to the closest relevant code block.\n\n${review.review}`
+        : review.review
+      const comment: ReviewComments[0] = { path: review.file, body, line: endLine, side: 'RIGHT' }
+      if (startLine < endLine) {
+        comment.start_line = startLine
+        comment.start_side = 'RIGHT'
+      }
+      postableComments.push(comment)
     }
 
     let reviewBody = overview ?? ''
